@@ -347,6 +347,13 @@ func (s *Server) createModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	for _, sf := range staged {
+		if msg := unsupportedUpload(sf.origName); msg != "" {
+			writeError(w, http.StatusUnsupportedMediaType, msg)
+			return
+		}
+	}
+
 	if name == "" {
 		name = defaultModelName(staged[0].origName)
 	}
@@ -369,7 +376,7 @@ func (s *Server) createModel(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "invalid zip archive: "+zerr.Error())
 				return
 			}
-			written = append(written, extracted...)
+			written = append(written, catalogable(extracted)...)
 			continue
 		}
 		if isIgnoredFile(sf.origName) {
@@ -455,6 +462,43 @@ func (s *Server) createModel(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, m)
 }
 
+// unsupportedUpload returns an error message if the scanner would never catalog this file.
+// Files that are ignored on purpose (.DS_Store, raw G-code) are not an error; they are skipped.
+func unsupportedUpload(filename string) string {
+	if strings.EqualFold(filepath.Ext(filename), ".zip") || isIgnoredFile(filename) || isCatalogableFile(filename) {
+		return ""
+	}
+	return fmt.Sprintf("unsupported file type: %s", filename)
+}
+
+// catalogable drops files the scanner would not index. They stay on disk, as unpacked.
+func catalogable(files []WrittenFile) []WrittenFile {
+	out := make([]WrittenFile, 0, len(files))
+	for _, wf := range files {
+		if isCatalogableFile(wf.RelPath) {
+			out = append(out, wf)
+		}
+	}
+	return out
+}
+
+// extractUploadedZip stages an uploaded zip in a temp file and unpacks it into a model folder.
+func (s *Server) extractUploadedZip(lib Library, relDir string, r io.Reader) ([]WrittenFile, error) {
+	tf, err := os.CreateTemp("", "modelfold-upload-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(tf.Name())
+	_, err = io.Copy(tf, r)
+	if cerr := tf.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.storage.ExtractZip(lib.RootPath, relDir, tf.Name(), s.cfg.MaxUploadBytes)
+}
+
 func (s *Server) addModelFiles(w http.ResponseWriter, r *http.Request) {
 	mid := r.PathValue("id")
 	m, err := s.store.GetModel(r.Context(), mid)
@@ -483,6 +527,12 @@ func (s *Server) addModelFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	added := 0
+	// Runs on early returns too, so files stored before a rejected one are searchable.
+	defer func() {
+		if added > 0 {
+			_ = s.store.RebuildFTSForModel(r.Context(), m.ID)
+		}
+	}()
 	for {
 		part, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
@@ -497,35 +547,53 @@ func (s *Server) addModelFiles(w http.ResponseWriter, r *http.Request) {
 			_ = part.Close()
 			continue
 		}
-		wf, werr := s.storage.WriteFile(lib.RootPath, m.RelPath, fname, part, s.cfg.MaxUploadBytes)
-		_ = part.Close()
-		if werr != nil {
-			writeError(w, http.StatusInternalServerError, werr.Error())
+		if msg := unsupportedUpload(fname); msg != "" {
+			_ = part.Close()
+			writeError(w, http.StatusUnsupportedMediaType, msg)
 			return
 		}
-		ext, mt, isPr, isIm := classifyFile(wf.RelPath)
-		if _, err := s.store.UpsertModelFile(r.Context(), ModelFile{
-			ModelID:     m.ID,
-			RelPath:     wf.RelPath,
-			Filename:    filepath.Base(wf.RelPath),
-			Ext:         ext,
-			MimeType:    mt,
-			Size:        wf.Size,
-			SHA256:      wf.SHA256,
-			UpAxis:      "+z",
-			IsPrintable: isPr,
-			IsImage:     isIm,
-		}); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
+		var written []WrittenFile
+		if strings.EqualFold(filepath.Ext(fname), ".zip") {
+			extracted, zerr := s.extractUploadedZip(lib, m.RelPath, part)
+			_ = part.Close()
+			if zerr != nil {
+				writeError(w, http.StatusBadRequest, "invalid zip archive: "+zerr.Error())
+				return
+			}
+			written = catalogable(extracted)
+		} else {
+			wf, werr := s.storage.WriteFile(lib.RootPath, m.RelPath, fname, part, s.cfg.MaxUploadBytes)
+			_ = part.Close()
+			if werr != nil {
+				writeError(w, http.StatusInternalServerError, werr.Error())
+				return
+			}
+			written = []WrittenFile{wf}
 		}
-		added++
+		for _, wf := range written {
+			ext, mt, isPr, isIm := classifyFile(wf.RelPath)
+			if _, err := s.store.UpsertModelFile(r.Context(), ModelFile{
+				ModelID:     m.ID,
+				RelPath:     wf.RelPath,
+				Filename:    filepath.Base(wf.RelPath),
+				Ext:         ext,
+				MimeType:    mt,
+				Size:        wf.Size,
+				SHA256:      wf.SHA256,
+				UpAxis:      "+z",
+				IsPrintable: isPr,
+				IsImage:     isIm,
+			}); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			added++
+		}
 	}
 	if added == 0 {
 		writeError(w, http.StatusBadRequest, "no valid files uploaded")
 		return
 	}
-	_ = s.store.RebuildFTSForModel(r.Context(), m.ID)
 	updated, err := s.store.GetModel(r.Context(), m.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
