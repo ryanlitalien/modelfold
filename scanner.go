@@ -18,6 +18,8 @@ type ScanReport struct {
 	ModelsUpdated    int `json:"models_updated"`
 	FilesAdded       int `json:"files_added"`
 	FilesRemoved     int `json:"files_removed"`
+	ModelsMissing    int `json:"models_missing"`
+	ModelsRestored   int `json:"models_restored"`
 }
 
 // Scanner walks configured library folders in-place to pick up newly added or synced files.
@@ -81,6 +83,8 @@ func (sc *Scanner) ScanAll(ctx context.Context) (ScanReport, error) {
 		rep.ModelsUpdated += r.ModelsUpdated
 		rep.FilesAdded += r.FilesAdded
 		rep.FilesRemoved += r.FilesRemoved
+		rep.ModelsMissing += r.ModelsMissing
+		rep.ModelsRestored += r.ModelsRestored
 	}
 	return rep, nil
 }
@@ -93,7 +97,7 @@ func (sc *Scanner) scanLibraryLocked(ctx context.Context, lib Library) (ScanRepo
 	}
 
 	// Load all known models (including soft-deleted ones so we don't resurrect deleted items).
-	rows, err := sc.store.db.QueryContext(ctx, `SELECT id, rel_path, deleted_at FROM models WHERE library_id = ?`, lib.ID)
+	rows, err := sc.store.db.QueryContext(ctx, `SELECT id, rel_path, deleted_at, missing FROM models WHERE library_id = ?`, lib.ID)
 	if err != nil {
 		return rep, err
 	}
@@ -101,27 +105,51 @@ func (sc *Scanner) scanLibraryLocked(ctx context.Context, lib Library) (ScanRepo
 		id      string
 		relPath string
 		deleted bool
+		missing bool
 	}
 	knownByRel := map[string]knownModel{}
 	var activeModels []knownModel
 	for rows.Next() {
 		var km knownModel
 		var del *string
-		if err := rows.Scan(&km.id, &km.relPath, &del); err != nil {
+		if err := rows.Scan(&km.id, &km.relPath, &del, &km.missing); err != nil {
 			_ = rows.Close()
 			return rep, err
 		}
 		km.relPath = filepath.ToSlash(filepath.Clean(km.relPath))
 		km.deleted = del != nil
 		knownByRel[km.relPath] = km
-		if !km.deleted {
+		if !km.deleted || km.missing {
 			activeModels = append(activeModels, km)
 		}
 	}
 	_ = rows.Close()
 
 	// 1. Refresh files inside every existing active model directory.
+	// An empty root usually means a network share is not mounted, so nothing is marked missing then.
+	rootHasEntries := false
+	if ents, rerr := os.ReadDir(lib.RootPath); rerr == nil {
+		rootHasEntries = len(ents) > 0
+	}
 	for _, km := range activeModels {
+		_, serr := os.Stat(filepath.Join(lib.RootPath, filepath.FromSlash(km.relPath)))
+		switch {
+		case serr == nil && km.missing:
+			if err := sc.store.SetModelMissing(ctx, km.id, false); err != nil {
+				return rep, err
+			}
+			rep.ModelsRestored++
+		case os.IsNotExist(serr):
+			if !km.missing && rootHasEntries {
+				if err := sc.store.SetModelMissing(ctx, km.id, true); err != nil {
+					return rep, err
+				}
+				rep.ModelsMissing++
+			}
+			continue
+		case serr != nil:
+			continue // unreadable, not gone: leave the catalog as it is
+		}
 		added, removed, changed, err := sc.syncModelDir(ctx, lib, km.id, km.relPath)
 		if err != nil {
 			return rep, err

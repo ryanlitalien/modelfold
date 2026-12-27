@@ -186,8 +186,35 @@ CREATE VIRTUAL TABLE IF NOT EXISTS models_fts USING fts5(
 	tokenize='unicode61'
 );
 `
-	_, err := s.db.Exec(schema)
-	return err
+	if _, err := s.db.Exec(schema); err != nil {
+		return err
+	}
+	// missing = 1 marks a model hidden by the scanner because its folder is gone, as opposed to one
+	// the user deleted. The scanner restores it, tags and notes included, if the folder comes back.
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('models') WHERE name = 'missing'`).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		if _, err := s.db.Exec(`ALTER TABLE models ADD COLUMN missing INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SetModelMissing hides a model whose folder is gone, or restores one whose folder came back.
+func (s *Store) SetModelMissing(ctx context.Context, id string, missing bool) error {
+	q := `UPDATE models SET missing = 0, deleted_at = NULL WHERE id = ? AND missing = 1`
+	args := []any{id}
+	if missing {
+		q = `UPDATE models SET missing = 1, deleted_at = ? WHERE id = ? AND deleted_at IS NULL`
+		args = []any{nowISO(), id}
+	}
+	if _, err := s.db.ExecContext(ctx, q, args...); err != nil {
+		return err
+	}
+	return s.RebuildFTSForModel(ctx, id)
 }
 
 func nowISO() string { return time.Now().UTC().Format(time.RFC3339) }
@@ -701,7 +728,8 @@ ON CONFLICT(id) DO UPDATE SET
 	license = excluded.license,
 	preview_file_id = CASE WHEN excluded.preview_file_id != '' THEN excluded.preview_file_id ELSE models.preview_file_id END,
 	updated_at = excluded.updated_at,
-	deleted_at = NULL`,
+	deleted_at = NULL,
+	missing = 0`,
 		in.ID, in.LibraryID, in.Name, in.RelPath, in.Notes, in.SourceURL, in.License, in.PreviewFileID, in.CreatedAt, in.UpdatedAt)
 	if err != nil {
 		return "", err

@@ -127,9 +127,9 @@ Usage:
 					rep, err := scanner.ScanAll(ctx)
 					if err != nil {
 						log.Printf("periodic scan error: %v", err)
-					} else if rep.ModelsAdded > 0 || rep.ModelsUpdated > 0 {
-						log.Printf("periodic scan: added=%d updated=%d files_added=%d removed=%d",
-							rep.ModelsAdded, rep.ModelsUpdated, rep.FilesAdded, rep.FilesRemoved)
+					} else if rep.ModelsAdded > 0 || rep.ModelsUpdated > 0 || rep.ModelsMissing > 0 || rep.ModelsRestored > 0 {
+						log.Printf("periodic scan: added=%d updated=%d files_added=%d removed=%d missing=%d restored=%d",
+							rep.ModelsAdded, rep.ModelsUpdated, rep.FilesAdded, rep.FilesRemoved, rep.ModelsMissing, rep.ModelsRestored)
 					}
 				}
 			}
