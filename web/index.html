@@ -98,7 +98,7 @@ const $ = id => document.getElementById(id);
 let state = { q: "", library: "", tag: "", libs: [], tags: [], items: [], page: 1 };
 const getTok = () => localStorage.getItem("modelfold_token") || "";
 const authHeaders = () => getTok() ? { "Authorization": "Bearer " + getTok() } : {};
-const fmtBytes = b => b >= 1048576 ? (b/1048576).toFixed(1) + " MB" : b >= 1024 ? (b/1024).toFixed(0) + " KB" : b + " B";
+const fmtBytes = b => b >= 1073741824 ? (b/1073741824).toFixed(1) + " GB" : b >= 1048576 ? (b/1048576).toFixed(1) + " MB" : b >= 1024 ? (b/1024).toFixed(0) + " KB" : b + " B";
 const esc = s => String(s || "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
 
 async function api(path, opts = {}) {
