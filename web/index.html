@@ -4,6 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Modelfold — 3D Model Vault</title>
+<script type="importmap">
+{ "imports": { "three": "/vendor/three-0.188.0/build/three.module.js", "three/addons/": "/vendor/three-0.188.0/addons/" } }
+</script>
 <style>
   :root {
     --bg: #0e1116; --panel: #161b22; --panel2: #1c222b; --border: #2a313c;
@@ -48,6 +51,23 @@
   .modal-hdr { display: flex; justify-content: space-between; align-items: start; gap: 12px; margin-bottom: 12px; }
   .file-list { display: flex; flex-direction: column; gap: 6px; margin: 12px 0; }
   .file-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 10px; background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; }
+  #detail-modal { max-width: 1120px; }
+  .panes { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
+  .panes.single { grid-template-columns: 1fr; }
+  .pane { position: relative; height: 380px; background: #0a0d12; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .pane > img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .pane pre { margin: 0; padding: 10px; height: 100%; overflow: auto; white-space: pre-wrap; font: 12px/1.4 monospace; }
+  .pane-msg { height: 100%; display: flex; align-items: center; justify-content: center; text-align: center; padding: 20px; }
+  .pane-cap { position: absolute; left: 8px; right: 8px; bottom: 6px; font-size: 11px; color: var(--muted); pointer-events: none; text-shadow: 0 0 4px #000; overflow-wrap: anywhere; }
+  #btn-reset { position: absolute; top: 8px; right: 8px; }
+  .file-row[data-file] { cursor: pointer; }
+  .file-row:hover, .file-row.active { border-color: var(--accent); }
+  .file-main { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1; }
+  .file-main > div:last-child { min-width: 0; overflow-wrap: anywhere; }
+  .fthumb { flex: none; width: 96px; height: 72px; background: #0a0d12; border-radius: 6px; overflow: hidden; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 12px; }
+  .fthumb img { width: 100%; height: 100%; object-fit: cover; }
+  .fthumb pre { margin: 0; padding: 4px; width: 100%; height: 100%; overflow: hidden; font: 5px/1.3 monospace; white-space: pre-wrap; }
+  @media (max-width: 760px) { .panes { grid-template-columns: 1fr; } .pane { height: 280px; } }
   .muted { color: var(--muted); font-size: 12px; }
   footer { padding: 14px 18px; color: var(--muted); font-size: 12px; border-top: 1px solid var(--border); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 </style>
@@ -139,6 +159,7 @@ async function loadModels() {
   const res = await api("/api/v1/models?" + p.toString());
   state.items = res.items || [];
   const g = $("grid");
+  $("empty").textContent = "No models match your filter.";
   $("empty").style.display = state.items.length ? "none" : "block";
   g.innerHTML = state.items.map(m => `
     <div class="card" onclick="openModel('${esc(m.id)}')">
@@ -151,8 +172,190 @@ async function loadModels() {
     </div>`).join("");
 }
 
-async function openModel(id) {
+// ---- Model detail: picture, 3D viewer and one row per file ----
+const MESH = [".stl", ".3mf", ".obj", ".step", ".stp"];
+const TEXT = [".md", ".txt", ".json", ".scad", ".csv", ".yaml", ".yml", ".gcode"];
+const AUTO_MAX = 40 * 1048576;   // bigger files are fetched only when clicked
+const HEAVY = 40 * 1048576;      // more geometry than this can freeze the page, so it is parsed only when clicked
+const extOf = f => (f.ext || "").toLowerCase();
+const isMesh = f => MESH.includes(extOf(f));
+const isText = f => TEXT.includes(extOf(f));
+const viewerLib = () => import("/viewer.js");
+let detail = null; // { m, abort, urls, view, seq }
+
+const fmtInfo = i => [
+  i.size && i.size.map(n => n.toFixed(1)).join(" × ") + " mm",
+  i.triangles && i.triangles.toLocaleString() + " triangles",
+  i.pixels
+].filter(Boolean).join(" · ");
+
+async function fetchFile(f, signal, headers = {}) {
+  const r = await fetch(f.raw_url, { signal, headers: Object.assign({}, authHeaders(), headers) });
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return r;
+}
+
+// Rendered thumbnails are kept in the browser, keyed by the file's ETag so an edited file is redrawn.
+const thumbDB = () => thumbDB.p ||= new Promise(res => {
+  try {
+    const q = indexedDB.open("modelfold-thumbs", 1);
+    q.onupgradeneeded = () => q.result.createObjectStore("t");
+    q.onsuccess = () => res(q.result);
+    q.onerror = () => res(null);
+  } catch { res(null); }
+});
+async function thumbCache(mode, key, val) {
+  const db = await thumbDB();
+  if (!db) return null;
+  return new Promise(res => {
+    const st = db.transaction("t", mode).objectStore("t");
+    const q = mode === "readonly" ? st.get(key) : st.put(val, key);
+    q.onsuccess = () => res(q.result);
+    q.onerror = () => res(null);
+  });
+}
+
+function setRow(d, f, { blob, info }) {
+  const row = $("detail-modal").querySelector(`[data-file="${CSS.escape(f.id)}"]`);
+  if (!row || detail !== d) return;
+  if (blob) {
+    const img = new Image();
+    img.src = URL.createObjectURL(blob);
+    d.urls.push(img.src);
+    row.querySelector(".fthumb").replaceChildren(img);
+  }
+  if (info) row.querySelector(".finfo").textContent = fmtInfo(info);
+}
+
+async function meshThumb(d, f) {
+  const signal = d.abort.signal;
+  const head = await fetch(f.raw_url, { method: "HEAD", signal, headers: authHeaders() });
+  const key = f.id + ":" + (head.headers.get("ETag") || f.size);
+  const hit = await thumbCache("readonly", key);
+  if (hit) return setRow(d, f, hit);
+  const buf = await (await fetchFile(f, signal)).arrayBuffer();
+  const lib = await viewerLib();
+  const out = { blob: extOf(f) === ".3mf" ? lib.embedded3MFImage(buf) : null, info: null };
+  const heavy = lib.meshBytes(buf, extOf(f)) > HEAVY;
+  if (heavy && !out.blob) {
+    const box = $("detail-modal").querySelector(`[data-file="${CSS.escape(f.id)}"] .fthumb`);
+    if (box && detail === d) box.textContent = "Click to view";
+    return;
+  }
+  if (!heavy) {
+    try {
+      const { object, info } = await lib.parse(buf, extOf(f), signal);
+      out.info = info;
+      try { if (!out.blob) out.blob = await lib.renderThumb(object); } finally { lib.dispose(object); }
+    } catch (e) { if (!out.blob) throw e; }
+  }
+  await thumbCache("readwrite", key, out);
+  setRow(d, f, out);
+}
+
+// Files are done one at a time, so a model with many parts does not flood the browser.
+async function fillThumbs(d) {
+  for (const f of d.m.files || []) {
+    if (detail !== d) return;
+    const box = $("detail-modal").querySelector(`[data-file="${CSS.escape(f.id)}"] .fthumb`);
+    try {
+      if (isText(f)) {
+        const t = await (await fetchFile(f, d.abort.signal, { Range: "bytes=0-1500" })).text();
+        const pre = document.createElement("pre");
+        pre.textContent = t;
+        if (detail === d) box.replaceChildren(pre);
+      } else if (isMesh(f)) {
+        if (f.size > AUTO_MAX) box.textContent = "Click to view";
+        else await meshThumb(d, f);
+      }
+    } catch (e) {
+      if (e.name === "AbortError") return;
+      box.textContent = "No preview";
+      box.title = e.message;
+    }
+    await new Promise(r => setTimeout(r));
+  }
+}
+
+function paneMsg(el, msg) {
+  const div = document.createElement("div");
+  div.className = "pane-msg muted";
+  div.textContent = msg;
+  el.replaceChildren(div);
+}
+
+async function showFile(d, f, fromUser) {
+  if (fromUser) history.replaceState(null, "", modelURL(d.m.id, f.id));
+  $("detail-modal").querySelectorAll(".file-row").forEach(r => r.classList.toggle("active", r.dataset.file === f.id));
+  if (f.is_image) return showImage(f.raw_url, f.filename);
+  if (!isMesh(f) && !isText(f)) return;
+  const seq = ++d.seq, el = $("pane-3d"), stale = () => detail !== d || seq !== d.seq;
+  $("panes").classList.toggle("single", $("pane-img").style.display === "none");
+  el.style.display = "";
+  d.view?.close();
+  d.view = null;
+  $("btn-reset").style.display = "none";
+  $("cap-3d").textContent = f.filename;
+  paneMsg($("view-3d"), `Loading ${f.filename} (${fmtBytes(f.size)})…`);
+  try {
+    if (isText(f)) {
+      const big = f.size > 262144;
+      const text = await (await fetchFile(f, d.abort.signal, big ? { Range: "bytes=0-262143" } : {})).text();
+      if (stale()) return;
+      const pre = document.createElement("pre");
+      pre.textContent = text + (big ? "\n…" : "");
+      $("view-3d").replaceChildren(pre);
+      $("cap-3d").textContent = "";
+      return;
+    }
+    const buf = await (await fetchFile(f, d.abort.signal)).arrayBuffer();
+    if (stale()) return;
+    const lib = await viewerLib();
+    if (lib.meshBytes(buf, extOf(f)) > HEAVY) {
+      if (!fromUser) return paneMsg($("view-3d"), "This is a very detailed model. Click its file below to load the 3D view; it can take up to a minute.");
+      paneMsg($("view-3d"), "Building a very detailed model. The page may freeze for up to a minute…");
+      await new Promise(r => setTimeout(r, 50)); // let the message appear first
+      if (stale()) return;
+    }
+    const { object, info } = await lib.parse(buf, extOf(f), d.abort.signal);
+    if (stale()) return lib.dispose(object);
+    d.view = lib.show($("view-3d"), object);
+    $("btn-reset").style.display = "";
+    $("cap-3d").textContent = `${f.filename} · ${fmtInfo(info)}`;
+    setRow(d, f, { info });
+  } catch (e) {
+    if (e.name !== "AbortError" && !stale()) paneMsg($("view-3d"), "No 3D preview: " + e.message);
+  }
+}
+
+function showImage(url, name) {
+  $("pane-img").style.display = "";
+  $("panes").classList.toggle("single", $("pane-3d").style.display === "none");
+  $("pane-img").querySelector("img").src = url;
+  $("cap-img").textContent = name;
+}
+
+const modelURL = (id, file) => "/models/" + encodeURIComponent(id) + (file ? "?file=" + encodeURIComponent(file) : "");
+
+function endDetail() {
+  if (!detail) return;
+  const d = detail;
+  detail = null;
+  d.abort.abort();
+  d.view?.close();
+  d.urls.forEach(u => URL.revokeObjectURL(u));
+}
+
+let openSeq = 0;
+async function openModel(id, { push = true, file = "" } = {}) {
+  const seq = ++openSeq;
   const m = await api("/api/v1/models/" + encodeURIComponent(id));
+  if (seq !== openSeq) return;
+  endDetail();
+  if (push && location.pathname !== modelURL(m.id)) history.pushState(null, "", modelURL(m.id));
+  const files = m.files || [];
+  const cover = files.find(f => f.raw_url === m.preview_image);
+  const d = detail = { m, abort: new AbortController(), urls: [], view: null, seq: 0 };
   $("detail-modal").innerHTML = `
     <div class="modal-hdr">
       <div>
@@ -161,7 +364,10 @@ async function openModel(id) {
       </div>
       <button class="btn sm" onclick="closeDetail()">Close</button>
     </div>
-    ${m.preview_image ? `<img src="${esc(m.preview_image)}" style="max-height:240px;border-radius:8px;margin-bottom:10px;display:block;">` : ""}
+    <div class="panes single" id="panes">
+      <div class="pane" id="pane-img" style="display:none"><img alt=""><div class="pane-cap" id="cap-img"></div></div>
+      <div class="pane" id="pane-3d" style="display:none"><div id="view-3d" style="height:100%"></div><button class="btn sm" id="btn-reset" style="display:none">Reset view</button><div class="pane-cap" id="cap-3d"></div></div>
+    </div>
     ${m.source_url ? `<div style="margin-bottom:8px;"><a href="${esc(m.source_url)}" target="_blank" rel="noopener">${esc(m.source_url)} ↗</a></div>` : ""}
     <div style="display:flex;gap:8px;margin-bottom:10px;align-items:center;">
       <input id="ed-name" type="text" value="${esc(m.name)}" style="flex:1">
@@ -170,14 +376,37 @@ async function openModel(id) {
     </div>
     ${m.notes ? `<pre style="white-space:pre-wrap;background:var(--panel2);padding:10px;border-radius:8px;font:12px/1.4 monospace;max-height:140px;overflow:auto;">${esc(m.notes)}</pre>` : ""}
     <div class="file-list">
-      ${(m.files || []).map(f => `
-        <div class="file-row">
-          <div><strong>${esc(f.filename)}</strong> <span class="muted">${fmtBytes(f.size)} · ${esc(f.ext || f.mime_type)}</span></div>
+      ${files.map(f => `
+        <div class="file-row" data-file="${esc(f.id)}">
+          <div class="file-main">
+            <div class="fthumb">${f.is_image ? `<img src="${esc(f.raw_url)}" loading="lazy" alt="">` : esc((f.ext || "file").replace(/^\./, "").toUpperCase())}</div>
+            <div><strong>${esc(f.filename)}</strong><div class="muted">${fmtBytes(f.size)} · ${esc(f.ext || f.mime_type)}</div><div class="muted finfo"></div></div>
+          </div>
           <a class="btn sm" href="${esc(f.raw_url)}" download="${esc(f.filename)}">Download</a>
         </div>`).join("")}
     </div>
     <div id="det-msg" class="muted"></div>`;
+  $("btn-reset").onclick = () => d.view?.reset();
+  $("detail-modal").querySelectorAll(".file-row").forEach(row => {
+    const f = files.find(x => x.id === row.dataset.file);
+    row.onclick = e => {
+      if (e.target.closest("a")) return;
+      showFile(d, f, true);
+      $("panes").scrollIntoView({ block: "nearest", behavior: "smooth" });
+    };
+    const img = f.is_image && row.querySelector("img");
+    if (img) img.onload = () => { row.querySelector(".finfo").textContent = `${img.naturalWidth} × ${img.naturalHeight} px`; };
+  });
   $("detail-bg").classList.add("open");
+  $("detail-modal").scrollTop = 0;
+  if (m.preview_image) showImage(m.preview_image, cover ? cover.filename : "");
+  // Start with the file named in the link, or else the largest one that is quick to load.
+  const wanted = files.find(f => f.id === file);
+  const light = files.filter(f => isMesh(f) && f.size <= AUTO_MAX).sort((a, b) =>
+    /^\.ste?p$/.test(extOf(a)) - /^\.ste?p$/.test(extOf(b)) || b.size - a.size)[0];
+  if (light && (!wanted || wanted.is_image)) await showFile(d, light);
+  if (wanted && detail === d) await showFile(d, wanted);
+  fillThumbs(d);
 }
 
 async function saveModel(id) {
@@ -193,7 +422,21 @@ async function saveModel(id) {
   } catch (e) { $("det-msg").textContent = "Error: " + e.message; }
 }
 
-function closeDetail() { $("detail-bg").classList.remove("open"); }
+function closeDetail(push = true) {
+  openSeq++;
+  endDetail();
+  $("detail-bg").classList.remove("open");
+  if (push && location.pathname !== "/") history.pushState(null, "", "/");
+}
+
+// The address bar decides what is open: /models/<id>, optionally with ?file=<file id>.
+function openFromURL() {
+  const m = location.pathname.match(/^\/models\/([a-zA-Z0-9_-]+)$/) || location.hash.match(/^#model=([a-zA-Z0-9_-]+)$/);
+  if (!m) return closeDetail(false);
+  openModel(m[1], { push: false, file: new URLSearchParams(location.search).get("file") || "" })
+    .catch(e => { $("empty").style.display = "block"; $("empty").textContent = `Could not open model ${m[1]}: ${e.message}`; });
+}
+window.onpopstate = openFromURL;
 function closeUpload() { $("upload-bg").classList.remove("open"); }
 
 $("btn-upload").onclick = () => { $("up-err").textContent = ""; $("upload-bg").classList.add("open"); };
@@ -235,10 +478,7 @@ $("q").oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(() 
 $("detail-bg").onclick = e => { if (e.target === $("detail-bg")) closeDetail(); };
 $("upload-bg").onclick = e => { if (e.target === $("upload-bg")) closeUpload(); };
 
-loadMeta().then(loadModels).then(() => {
-  const m = location.pathname.match(/^\/models\/([a-zA-Z0-9_-]+)$/) || location.hash.match(/^#model=([a-zA-Z0-9_-]+)$/);
-  if (m) openModel(m[1]).catch(() => {});
-});
+loadMeta().then(() => loadModels()).then(openFromURL);
 </script>
 </body>
 </html>
