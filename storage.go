@@ -32,6 +32,9 @@ var (
 		".scad":  true,
 		".step":  true,
 		".stp":   true,
+		".iges":  true,
+		".igs":   true,
+		".dae":   true,
 		".f3d":   true,
 		".fcstd": true,
 		".blend": true,
@@ -214,6 +217,22 @@ func isCatalogableFile(filename string) bool {
 	return printableExts[ext] || imageExts[ext] || sourceExts[ext]
 }
 
+// availablePath returns p, or p with a "-2", "-3"... suffix if something already exists there.
+func availablePath(p string) (string, error) {
+	ext := filepath.Ext(p)
+	stem := strings.TrimSuffix(p, ext)
+	cand := p
+	for i := 2; i <= 1000; i++ {
+		if _, err := os.Lstat(cand); os.IsNotExist(err) {
+			return cand, nil
+		} else if err != nil {
+			return "", err
+		}
+		cand = fmt.Sprintf("%s-%d%s", stem, i, ext)
+	}
+	return "", fmt.Errorf("too many files named %q", filepath.Base(p))
+}
+
 // WriteFile streams r into rootPath/relDir/filename safely via a temp file + rename.
 func (s *LocalStorage) WriteFile(rootPath, relDir, filename string, r io.Reader, maxBytes int64) (WrittenFile, error) {
 	dirAbs, err := s.ResolvePath(rootPath, relDir)
@@ -225,19 +244,12 @@ func (s *LocalStorage) WriteFile(rootPath, relDir, filename string, r io.Reader,
 	}
 	cleanName := sanitizeFilename(filename)
 	destAbs := filepath.Join(dirAbs, cleanName)
-	// Avoid clobbering an existing file inside the same upload by disambiguating if needed.
-	if _, err := os.Stat(destAbs); err == nil {
-		ext := filepath.Ext(cleanName)
-		stem := strings.TrimSuffix(cleanName, ext)
-		for i := 2; i < 1000; i++ {
-			cand := fmt.Sprintf("%s-%d%s", stem, i, ext)
-			if _, serr := os.Stat(filepath.Join(dirAbs, cand)); os.IsNotExist(serr) {
-				cleanName = cand
-				destAbs = filepath.Join(dirAbs, cand)
-				break
-			}
-		}
+	// Avoid clobbering an existing file by disambiguating if needed.
+	destAbs, err = availablePath(destAbs)
+	if err != nil {
+		return WrittenFile{}, err
 	}
+	cleanName = filepath.Base(destAbs)
 
 	tmp, err := os.CreateTemp(dirAbs, ".modelfold-tmp-*")
 	if err != nil {
@@ -281,7 +293,8 @@ func (s *LocalStorage) WriteFile(rootPath, relDir, filename string, r io.Reader,
 }
 
 // ExtractZip safely unpacks a .zip archive into rootPath/relDir with zip-slip and size guards.
-func (s *LocalStorage) ExtractZip(rootPath, relDir, zipPath string, maxTotalBytes int64) ([]WrittenFile, error) {
+// Existing files are never overwritten, and on error every file it created is removed again.
+func (s *LocalStorage) ExtractZip(rootPath, relDir, zipPath string, maxTotalBytes int64) (written []WrittenFile, err error) {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return nil, err
@@ -346,7 +359,15 @@ func (s *LocalStorage) ExtractZip(rootPath, relDir, zipPath string, maxTotalByte
 		}
 	}
 
-	var written []WrittenFile
+	var created []string
+	defer func() {
+		if err != nil {
+			for _, p := range created {
+				_ = os.Remove(p)
+			}
+			written = nil
+		}
+	}()
 	var totalBytes int64
 	const maxFiles = 250
 	for _, e := range entries {
@@ -367,15 +388,21 @@ func (s *LocalStorage) ExtractZip(rootPath, relDir, zipPath string, maxTotalByte
 			return nil, err
 		}
 
+		if destAbs, err = availablePath(destAbs); err != nil {
+			return nil, err
+		}
+		rel = path.Join(path.Dir(rel), filepath.Base(destAbs))
+
 		rc, err := e.zf.Open()
 		if err != nil {
 			return nil, err
 		}
-		outF, err := os.OpenFile(destAbs, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		outF, err := os.OpenFile(destAbs, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o644)
 		if err != nil {
 			_ = rc.Close()
 			return nil, err
 		}
+		created = append(created, destAbs)
 		h := sha256.New()
 		rem := maxTotalBytes - totalBytes
 		if rem < 0 {
