@@ -327,6 +327,10 @@ func (s *Server) createModel(w http.ResponseWriter, r *http.Request) {
 		staged = append(staged, stagedFile{origName: cleanFn, tmpPath: tf.Name(), size: n})
 	}
 
+	if !validSourceURL(sourceURL) {
+		writeError(w, http.StatusBadRequest, "source_url must start with http:// or https://")
+		return
+	}
 	if len(staged) == 0 {
 		writeError(w, http.StatusBadRequest, "no files uploaded")
 		return

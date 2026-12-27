@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -713,6 +714,15 @@ func (s *Store) SetModelTags(ctx context.Context, modelID string, tags []string)
 	return nil
 }
 
+// validSourceURL allows an empty value or an absolute http(s) URL, so links cannot carry script.
+func validSourceURL(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
 type UpdateModelInput struct {
 	Name          *string
 	Notes         *string
@@ -742,6 +752,9 @@ func (s *Store) UpdateModel(ctx context.Context, id string, in UpdateModelInput)
 	srcURL := cur.SourceURL
 	if in.SourceURL != nil {
 		srcURL = strings.TrimSpace(*in.SourceURL)
+		if !validSourceURL(srcURL) {
+			return Model{}, errors.New("source_url must start with http:// or https://")
+		}
 	}
 	lic := cur.License
 	if in.License != nil {
