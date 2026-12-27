@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 var (
@@ -438,7 +439,11 @@ func parseReadmeMetadata(filePath string) (sourceURL, notes string) {
 	}
 	// Trim long READMEs to a tidy summary block.
 	if len(text) > 4000 {
-		text = text[:4000] + "…"
+		cut := 4000
+		for cut > 0 && !utf8.RuneStart(text[cut]) {
+			cut-- // do not split a multi-byte character
+		}
+		text = text[:cut] + "…"
 	}
 	return sourceURL, text
 }
