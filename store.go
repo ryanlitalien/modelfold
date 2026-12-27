@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	_ "modernc.org/sqlite"
 )
@@ -507,26 +508,45 @@ WHERE f.model_id = ? AND f.id = ? AND m.deleted_at IS NULL`, modelID, fileID).
 	return f, l, modelRel, nil
 }
 
-// buildFTSQuery turns user search text into a safe FTS5 prefix-AND query.
-func buildFTSQuery(q string) string {
-	tokens := strings.Fields(q)
-	if len(tokens) == 0 {
-		return ""
-	}
-	parts := make([]string, 0, len(tokens))
-	for _, tok := range tokens {
-		var clean strings.Builder
-		for _, r := range tok {
-			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
-				clean.WriteRune(r)
-			}
+// searchTokenCond builds a SQL condition that matches one whitespace-separated search word.
+//
+// The word goes to FTS5 as a quoted prefix phrase, so the index tokenizer splits it exactly as it
+// split the stored text ("v0.4" becomes the adjacent tokens "v0" and "4"). Words with punctuation
+// or non-ASCII characters are also matched as plain substrings, because they can start in the
+// middle of a token ("0.4" inside "v0.4", or part of an unspaced Chinese name).
+func searchTokenCond(tok string) (string, []any) {
+	hasWord, needSubstr := false, false
+	for _, r := range tok {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			hasWord = true
 		}
-		if s := clean.String(); s != "" {
-			// Quote hyphenated tokens so FTS5 doesn't treat '-' as NOT operator.
-			parts = append(parts, `"`+s+`"*`)
+		if r > unicode.MaxASCII || !(unicode.IsLetter(r) || unicode.IsNumber(r) || r == '_' || r == '-') {
+			needSubstr = true
 		}
 	}
-	return strings.Join(parts, " AND ")
+	var selects []string
+	var args []any
+	if hasWord {
+		selects = append(selects, `SELECT model_id FROM models_fts WHERE models_fts MATCH ?`)
+		args = append(args, `"`+strings.ReplaceAll(tok, `"`, `""`)+`"*`)
+	}
+	if needSubstr || !hasWord {
+		like := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(tok) + "%"
+		selects = append(selects, `SELECT model_id FROM models_fts
+WHERE name LIKE ? ESCAPE '\' OR notes LIKE ? ESCAPE '\' OR tags LIKE ? ESCAPE '\' OR filenames LIKE ? ESCAPE '\'`)
+		args = append(args, like, like, like, like)
+	}
+	return "m.id IN (" + strings.Join(selects, " UNION ") + ")", args
+}
+
+// searchTokens splits a search string into words and drops control characters.
+func searchTokens(q string) []string {
+	return strings.Fields(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, q))
 }
 
 type ListFilter struct {
@@ -569,14 +589,10 @@ func (s *Store) ListModels(ctx context.Context, flt ListFilter) (ListResult, err
 		where = append(where, "lower(mt.tag) = lower(?)")
 		args = append(args, strings.TrimSpace(flt.Tag))
 	}
-	if fts := buildFTSQuery(flt.Query); fts != "" {
-		joins = append(joins, "JOIN models_fts fts ON fts.model_id = m.id")
-		where = append(where, "models_fts MATCH ?")
-		args = append(args, fts)
-	} else if q := strings.TrimSpace(flt.Query); q != "" {
-		where = append(where, "(m.name LIKE ? OR m.notes LIKE ?)")
-		like := "%" + q + "%"
-		args = append(args, like, like)
+	for _, tok := range searchTokens(flt.Query) {
+		cond, condArgs := searchTokenCond(tok)
+		where = append(where, cond)
+		args = append(args, condArgs...)
 	}
 
 	joinSQL := strings.Join(joins, " ")
