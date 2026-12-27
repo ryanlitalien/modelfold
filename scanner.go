@@ -254,6 +254,13 @@ func (sc *Scanner) syncModelDir(ctx context.Context, lib Library, modelID, model
 			if cur.Size == info.Size() && cur.MimeType == mt && cur.IsPrintable == isPr && cur.IsImage == isIm {
 				return nil
 			}
+			sum := cur.SHA256
+			if sum != "" && cur.Size != info.Size() {
+				// The content changed on disk, so the hash stored at upload no longer describes it.
+				if sum, ierr = sha256File(p); ierr != nil {
+					return nil
+				}
+			}
 			_, uerr := sc.store.UpsertModelFile(ctx, ModelFile{
 				ID:          cur.ID,
 				ModelID:     modelID,
@@ -262,7 +269,7 @@ func (sc *Scanner) syncModelDir(ctx context.Context, lib Library, modelID, model
 				Ext:         ext,
 				MimeType:    mt,
 				Size:        info.Size(),
-				SHA256:      cur.SHA256,
+				SHA256:      sum,
 				UpAxis:      cur.UpAxis,
 				IsPrintable: isPr,
 				IsImage:     isIm,
