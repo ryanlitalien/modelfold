@@ -46,6 +46,11 @@ func newHTTPHandler(srv *Server) http.Handler {
 		_, _ = w.Write(indexBytes)
 	})
 	fileSrv := http.FileServer(http.FS(webRoot))
+	// Vendored libraries carry their version in the path, so browsers can keep them.
+	mux.HandleFunc("GET /vendor/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		fileSrv.ServeHTTP(w, r)
+	})
 	mux.Handle("GET /", fileSrv)
 	return mux
 }
