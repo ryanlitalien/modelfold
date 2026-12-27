@@ -120,14 +120,19 @@ async function loadMeta() {
 
 function renderBars() {
   $("lib-bar").innerHTML = `<span class="muted">Libraries:</span> ` +
-    `<button class="chip ${state.library === "" ? "active" : ""}" onclick="setLib('')">All</button>` +
-    state.libs.map(l => `<button class="chip ${state.library === l.id ? "active" : ""}" onclick="setLib('${esc(l.id)}')">${esc(l.name)} (${l.model_count})</button>`).join("");
+    `<button class="chip ${state.library === "" ? "active" : ""}" data-lib="">All</button>` +
+    state.libs.map(l => `<button class="chip ${state.library === l.id ? "active" : ""}" data-lib="${esc(l.id)}">${esc(l.name)} (${l.model_count})</button>`).join("");
   $("tag-bar").innerHTML = `<span class="muted">Tags:</span> ` +
-    (state.tag ? `<button class="chip active" onclick="setTag('')">${esc(state.tag)} ×</button>` : "") +
+    (state.tag ? `<button class="chip active" data-tag="">${esc(state.tag)} ×</button>` : "") +
     state.tags.filter(t => t.tag.toLowerCase() !== state.tag.toLowerCase()).map(t =>
-      `<button class="chip" onclick="setTag('${esc(t.tag)}')">${esc(t.tag)} <span class="muted">${t.count}</span></button>`
+      `<button class="chip" data-tag="${esc(t.tag)}">${esc(t.tag)} <span class="muted">${t.count}</span></button>`
     ).join("");
 }
+
+// Values are read from data attributes, never placed inside inline JavaScript.
+$("lib-bar").onclick = e => { const b = e.target.closest("[data-lib]"); if (b) setLib(b.dataset.lib); };
+$("tag-bar").onclick = e => { const b = e.target.closest("[data-tag]"); if (b) setTag(b.dataset.tag); };
+$("grid").onclick = e => { const c = e.target.closest("[data-model]"); if (c) openModel(c.dataset.model); };
 
 function setLib(id) { state.library = id; renderBars(); loadModels(); }
 function setTag(t) { state.tag = t; renderBars(); loadModels(); }
@@ -151,7 +156,7 @@ async function loadModels(append = false) {
   more.style.display = res.has_more ? "" : "none";
   more.textContent = `Load more (${state.items.length} of ${res.total})`;
   const html = items.map(m => `
-    <div class="card" onclick="openModel('${esc(m.id)}')">
+    <div class="card" data-model="${esc(m.id)}">
       <div class="thumb">${m.preview_image ? `<img src="${esc(m.preview_image)}" loading="lazy" alt="">` : `<span>${m.printable_count ? m.printable_count + " 3D file" + (m.printable_count>1?"s":"") : "Source files"}</span>`}</div>
       <div class="card-body">
         <div class="card-title" title="${esc(m.name)}">${esc(m.name)}</div>
@@ -174,11 +179,11 @@ async function openModel(id) {
       <button class="btn sm" onclick="closeDetail()">Close</button>
     </div>
     ${m.preview_image ? `<img src="${esc(m.preview_image)}" style="max-height:240px;border-radius:8px;margin-bottom:10px;display:block;">` : ""}
-    ${m.source_url ? `<div style="margin-bottom:8px;"><a href="${esc(m.source_url)}" target="_blank" rel="noopener">${esc(m.source_url)} ↗</a></div>` : ""}
+    ${/^https?:\/\//i.test(m.source_url) ? `<div style="margin-bottom:8px;"><a href="${esc(m.source_url)}" target="_blank" rel="noopener">${esc(m.source_url)} ↗</a></div>` : ""}
     <div style="display:flex;gap:8px;margin-bottom:10px;align-items:center;">
       <input id="ed-name" type="text" value="${esc(m.name)}" style="flex:1">
       <input id="ed-tags" type="text" value="${esc((m.tags||[]).join(', '))}" placeholder="tags" style="flex:1">
-      <button class="btn sm primary" onclick="saveModel('${esc(m.id)}')">Save</button>
+      <button class="btn sm primary" id="ed-save">Save</button>
     </div>
     ${m.notes ? `<pre style="white-space:pre-wrap;background:var(--panel2);padding:10px;border-radius:8px;font:12px/1.4 monospace;max-height:140px;overflow:auto;">${esc(m.notes)}</pre>` : ""}
     <div class="file-list">
@@ -189,6 +194,7 @@ async function openModel(id) {
         </div>`).join("")}
     </div>
     <div id="det-msg" class="muted"></div>`;
+  $("ed-save").onclick = () => saveModel(m.id);
   $("detail-bg").classList.add("open");
 }
 
