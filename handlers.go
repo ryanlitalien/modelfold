@@ -210,9 +210,8 @@ func (s *Server) rawFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "file unavailable")
 		return
 	}
-	if f.SHA256 != "" {
-		w.Header().Set("ETag", `"`+f.SHA256[:16]+`"`)
-	}
+	// Built from the file on disk, not the stored hash, so an edit is visible before the next scan.
+	w.Header().Set("ETag", fmt.Sprintf(`"%x-%x"`, info.ModTime().UnixNano(), info.Size()))
 	w.Header().Set("Cache-Control", "private, max-age=300")
 	setContentHeaders(w, f.MimeType, f.Filename)
 	http.ServeContent(w, r, f.Filename, info.ModTime(), fp)
