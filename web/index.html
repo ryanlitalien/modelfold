@@ -65,6 +65,7 @@
 <main>
   <div class="grid" id="grid"></div>
   <div id="empty" class="muted" style="display:none;padding:40px;text-align:center;">No models match your filter.</div>
+  <div style="text-align:center;padding:18px;"><button class="btn" id="btn-more" style="display:none">Load more</button></div>
 </main>
 <footer>
   <span id="foot-info">Modelfold · Go + SQLite</span>
@@ -94,7 +95,7 @@
 
 <script>
 const $ = id => document.getElementById(id);
-let state = { q: "", library: "", tag: "", libs: [], tags: [], items: [] };
+let state = { q: "", library: "", tag: "", libs: [], tags: [], items: [], page: 1 };
 const getTok = () => localStorage.getItem("modelfold_token") || "";
 const authHeaders = () => getTok() ? { "Authorization": "Bearer " + getTok() } : {};
 const fmtBytes = b => b >= 1048576 ? (b/1048576).toFixed(1) + " MB" : b >= 1024 ? (b/1024).toFixed(0) + " KB" : b + " B";
@@ -131,16 +132,25 @@ function renderBars() {
 function setLib(id) { state.library = id; renderBars(); loadModels(); }
 function setTag(t) { state.tag = t; renderBars(); loadModels(); }
 
-async function loadModels() {
-  const p = new URLSearchParams({ limit: "200" });
+let listSeq = 0;
+async function loadModels(append = false) {
+  const seq = ++listSeq;
+  const page = append ? state.page + 1 : 1;
+  const p = new URLSearchParams({ limit: "200", page: String(page) });
   if (state.q) p.set("q", state.q);
   if (state.library) p.set("library", state.library);
   if (state.tag) p.set("tag", state.tag);
   const res = await api("/api/v1/models?" + p.toString());
-  state.items = res.items || [];
+  if (seq !== listSeq) return; // a newer search or filter has replaced this request
+  const items = res.items || [];
+  state.page = page;
+  state.items = append ? state.items.concat(items) : items;
   const g = $("grid");
   $("empty").style.display = state.items.length ? "none" : "block";
-  g.innerHTML = state.items.map(m => `
+  const more = $("btn-more");
+  more.style.display = res.has_more ? "" : "none";
+  more.textContent = `Load more (${state.items.length} of ${res.total})`;
+  const html = items.map(m => `
     <div class="card" onclick="openModel('${esc(m.id)}')">
       <div class="thumb">${m.preview_image ? `<img src="${esc(m.preview_image)}" loading="lazy" alt="">` : `<span>${m.printable_count ? m.printable_count + " 3D file" + (m.printable_count>1?"s":"") : "Source files"}</span>`}</div>
       <div class="card-body">
@@ -149,6 +159,8 @@ async function loadModels() {
         <div class="tags">${(m.tags || []).slice(0, 4).map(t => `<span class="tag">${esc(t)}</span>`).join("")}</div>
       </div>
     </div>`).join("");
+  if (append) g.insertAdjacentHTML("beforeend", html);
+  else g.innerHTML = html;
 }
 
 async function openModel(id) {
@@ -228,6 +240,13 @@ $("upload-form").onsubmit = async (ev) => {
     await Promise.all([loadMeta(), loadModels()]);
   } catch (e) { $("up-err").textContent = e.message; }
   finally { $("up-submit").disabled = false; }
+};
+
+$("btn-more").onclick = async () => {
+  $("btn-more").disabled = true;
+  try { await loadModels(true); }
+  catch (e) { $("btn-more").textContent = "Load failed, try again: " + e.message; }
+  finally { $("btn-more").disabled = false; }
 };
 
 let searchTimer;
