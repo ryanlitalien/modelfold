@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -14,6 +15,7 @@ import (
 // ScanReport summarizes a library scan run.
 type ScanReport struct {
 	LibrariesScanned int `json:"libraries_scanned"`
+	RootFilesSkipped int `json:"root_files_skipped"`
 	ModelsAdded      int `json:"models_added"`
 	ModelsUpdated    int `json:"models_updated"`
 	FilesAdded       int `json:"files_added"`
@@ -25,10 +27,12 @@ type Scanner struct {
 	store   *Store
 	storage Storage
 	mu      sync.Mutex
+
+	rootFiles map[string]int // library ID -> loose root files last reported in the log
 }
 
 func NewScanner(store *Store, storage Storage) *Scanner {
-	return &Scanner{store: store, storage: storage}
+	return &Scanner{store: store, storage: storage, rootFiles: map[string]int{}}
 }
 
 func humanizeFolderName(relPath string) string {
@@ -77,6 +81,7 @@ func (sc *Scanner) ScanAll(ctx context.Context) (ScanReport, error) {
 			return rep, err
 		}
 		rep.LibrariesScanned++
+		rep.RootFilesSkipped += r.RootFilesSkipped
 		rep.ModelsAdded += r.ModelsAdded
 		rep.ModelsUpdated += r.ModelsUpdated
 		rep.FilesAdded += r.FilesAdded
@@ -176,6 +181,21 @@ func (sc *Scanner) scanLibraryLocked(ctx context.Context, lib Library) (ScanRepo
 	})
 	if err != nil {
 		return rep, err
+	}
+
+	// Every model is a folder, so files directly in the library root are not cataloged. Say so once.
+	if ents, rerr := os.ReadDir(lib.RootPath); rerr == nil {
+		for _, e := range ents {
+			if !e.IsDir() && isCatalogableFile(e.Name()) {
+				rep.RootFilesSkipped++
+			}
+		}
+		if n := rep.RootFilesSkipped; n != sc.rootFiles[lib.ID] {
+			sc.rootFiles[lib.ID] = n
+			if n > 0 {
+				log.Printf("library %q: %d file(s) directly in %s are not cataloged; put each model in its own folder", lib.ID, n, lib.RootPath)
+			}
+		}
 	}
 
 	sort.Strings(newDirs)

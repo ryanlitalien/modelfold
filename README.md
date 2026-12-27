@@ -11,7 +11,7 @@ Designed for self-hosters who want a fast, low-memory (`~13 MiB` RSS) catalog fo
 - **In-place filesystem libraries** — indexes existing folders without copying or reorganizing your files; supports read-only libraries (ideal for rsynced CAD folders) alongside a writable default upload library.
 - **Instant full-text search** — SQLite FTS5 across model names, notes, tags, and filenames.
 - **Synchronous uploads & safe `.zip` unpacking** — streaming `multipart/form-data` uploads with zip-slip protection, size/file-count caps, automatic wrapper-folder stripping, and Thingiverse `README.txt` metadata extraction.
-- **Incremental background scanner** — watches configured library roots on startup and on a configurable interval, ignoring build output folders (`out/`, `gcode/`), raw `.gcode`, `__MACOSX/`, dotfiles, and `datapackage.json`.
+- **Incremental background scanner** — watches configured library roots on startup and on a configurable interval, where each model is a folder (files directly in a library root are skipped and reported in the log), ignoring build output folders (`out/`, `gcode/`), raw `.gcode`, `__MACOSX/`, dotfiles, and `datapackage.json`.
 - **Read-only Manyfold migration** — `modelfold import-manyfold` imports libraries, models, files, tags, notes, preview selections, and original `public_id`s from an existing `manyfold.sqlite3` database without modifying Manyfold or touching model files.
 - **Observability built in** — JSON `/healthz` and Prometheus `/metrics` endpoints.
 
